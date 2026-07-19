@@ -16,6 +16,34 @@ const JBIN_KEY = "$2a$10$Fkj/9iLpta7weCmV94.6OOEge8KAUiRxITRW7vfFsO.ERBiP/rNjO";
 const JBIN_URL = "https://api.jsonbin.io/v3/b";
 const JBIN_HEADERS = { "Content-Type": "application/json", "X-Master-Key": JBIN_KEY };
 
+// ── MAKE.COM AUTOMATION WEBHOOKS ─────────────────────────────────────────
+// הדבק כאן את כתובות ה-Webhook שמתקבלות מ-Make אחרי בניית התרחישים.
+// הוראות הקמה מלאות בקובץ MAKE_AUTOMATION_SETUP.md
+const MAKE_WEBHOOKS = {
+  newOrder: "",     // תרחיש 1: הזמנה חדשה מהאתר → Sheets + Gmail + פריורטי
+  orderStatus: "",  // תרחיש 2: בדיקת סטטוס הזמנה בודדת (לפי מספר הזמנה)
+  stock: "",        // תרחיש 5: שליפת מפת מלאי (SKU → כמות) מפריורטי
+  contact: "",      // תרחיש 6: טופס יצירת קשר → Gmail
+};
+
+// קריאה כללית ל-Webhook של Make. מחזיר JSON אם יש, אחרת null במקרה כשל (לא זורק שגיאה למשתמש).
+async function callMakeWebhook(url, payload) {
+  if (!url) { console.warn("[CX] Make webhook לא מוגדר עדיין"); return null; }
+  try {
+    const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload || {}) });
+    if (!r.ok) return null;
+    const text = await r.text();
+    try { return JSON.parse(text); } catch { return text || true; }
+  } catch (e) {
+    console.error("[CX] Make webhook error:", e.message);
+    return null;
+  }
+}
+
+// מעקב הזמנות מקומי — כל דפדפן זוכר את מספרי ההזמנות ששלח, כדי להציג להן סטטוס
+function getMyOrderIds() { try { return JSON.parse(localStorage.getItem("cx-my-orders") || "[]"); } catch { return []; } }
+function addMyOrderId(id) { try { const l = getMyOrderIds(); l.unshift(id); localStorage.setItem("cx-my-orders", JSON.stringify(l.slice(0, 50))); } catch {} }
+
 // localStorage cache for instant reads
 function lcSave(key, val) { try { localStorage.setItem("cx2-"+key, JSON.stringify(val)); } catch{} }
 function lcLoad(key, fb)  { try { const r=localStorage.getItem("cx2-"+key); return r?JSON.parse(r):fb; } catch{ return fb; } }
@@ -191,6 +219,20 @@ export default function App() {
   }, []);
   useEffect(()=>{try{if(selCat)sessionStorage.setItem("celluxe-selcat",selCat);else sessionStorage.removeItem("celluxe-selcat");}catch{}}, [selCat]);
 
+  // ── מלאי חי מפריורטי (דרך Make) ─────────────────────────────────
+  // מפה של מקט -> כמות במלאי. מתעדכנת מ-Make (ר' MAKE_WEBHOOKS.stock) בעלייה ואז כל 5 דקות.
+  const [stockMap, setStockMap] = useState({});
+  useEffect(() => {
+    if (!MAKE_WEBHOOKS.stock) return;
+    const fetchStock = async () => {
+      const data = await callMakeWebhook(MAKE_WEBHOOKS.stock, {});
+      if (data && typeof data === "object") setStockMap(data);
+    };
+    fetchStock();
+    const iv = setInterval(fetchStock, 5 * 60 * 1000);
+    return () => clearInterval(iv);
+  }, []);
+
   // ── LOAD FROM CLOUD + CACHE ON MOUNT ───────────────────────────
   useEffect(() => {
     const timeout = setTimeout(() => setLoading(false), 15000);
@@ -246,6 +288,37 @@ export default function App() {
   const cartTotal = cart.reduce((s,c) => s + c.qty * parseFloat(c.prod.price||0), 0);
   const visibleCats = ALL_CATS.filter(c => !hiddenCats[c.id]);
 
+  // ── שליחת הזמנה ל-Make ────────────────────────────────────────────
+  // רץ כשהלקוח לוחץ "סיום הזמנה" בעגלה: בונה JSON של ההזמנה ושולח ל-Webhook הראשון (תרחיש 1).
+  // Make ממשיך משם: שורה בגיליון, מייל, והקמה בפריורטי.
+  const submitOrder = () => {
+    const orderId = "CX-" + Date.now().toString(36).toUpperCase();
+    const order = {
+      orderId,
+      createdAt: new Date().toISOString(),
+      items: cart.map(c => {
+        const col = c.selColor ? c.prod.colors?.find(x => x.hex === c.selColor) : null;
+        return {
+          sku: c.prod.sku || null,
+          name: c.prod.name,
+          color: col?.name || c.selColor || null,
+          colorSku: col?.sku || null,
+          qty: c.qty,
+          price: c.prod.price ? parseFloat(c.prod.price) : null,
+          note: c.note || "",
+        };
+      }),
+      total: cartTotal,
+      note: cartNote,
+      status: "התקבלה - ממתינה לטיפול",
+    };
+    addMyOrderId(orderId);
+    callMakeWebhook(MAKE_WEBHOOKS.newOrder, order);
+    setCart([]); setCartNote("");
+    localStorage.removeItem("cx-cart"); localStorage.removeItem("cx-cart-note");
+    setView("landing");
+  };
+
   // Global search across all categories and products
   const globalSearchResults = globalSearch.trim().length > 1 ? (() => {
     const q = globalSearch.trim().toLowerCase();
@@ -282,18 +355,24 @@ export default function App() {
 
   if (view === "login") return <LoginScreen pass={adminPass} setPass={setAdminPass} err={passErr} onLogin={tryLogin} onBack={() => setView("landing")} />;
   if (view === "admin") return <AdminView products={products} setProducts={setProducts} hiddenCats={hiddenCats} setHiddenCats={setHiddenCats} catImages={catImages} setCatImages={setCatImages} setLightbox={setLightbox} lightbox={lightbox} onLogout={() => setView("landing")} setAdminPassStored={setAdminPassStored} saveStatus={saveStatus} />;
-  if (view === "cart") return <CartPage cart={cart} cartTotal={cartTotal} chgCart={chgCart} updateCartNote={updateCartNote} setCart={setCart} cartNote={cartNote} setCartNote={setCartNote} onBack={() => setView("landing")} onOrderDone={()=>{setCart([]);setCartNote("");localStorage.removeItem("cx-cart");localStorage.removeItem("cx-cart-note");setView("landing");}} />;
+  if (view === "cart") return <CartPage cart={cart} cartTotal={cartTotal} chgCart={chgCart} updateCartNote={updateCartNote} setCart={setCart} cartNote={cartNote} setCartNote={setCartNote} onBack={() => setView("landing")} onOrderDone={submitOrder} />;
+  if (view === "orders") return <OrdersView onBack={() => setView("landing")} />;
+  if (view === "contact") return <ContactView onBack={() => setView("landing")} />;
 
   return (
     <div style={{minHeight:"100vh",background:"#0a0a0f",color:"#fff",direction:"rtl",fontFamily:"'Segoe UI',Arial,sans-serif",overflowX:"hidden"}}>
       <div style={{position:"sticky",top:0,zIndex:50,background:"rgba(10,10,15,.95)",backdropFilter:"blur(12px)",borderBottom:"1px solid rgba(255,255,255,.07)",padding:"10px 16px",display:"flex",alignItems:"center",justifyContent:"space-between"}}>
         <img src={CELLUXE_LOGO} alt="Celluxe" style={{height:38,objectFit:"contain"}}/>
         <img src={KOPEL_LOGO} alt="Kopel" style={{height:34,objectFit:"contain"}}/>
-        <button onClick={() => setView("cart")} style={{position:"relative",background:"rgba(245,158,11,.15)",border:"1px solid rgba(245,158,11,.3)",borderRadius:10,padding:"8px 14px",color:"#f59e0b",fontWeight:800,cursor:"pointer",fontSize:".85rem"}}>
-          🛒
-          {cartCount > 0 && <span style={{position:"absolute",top:-6,right:-6,background:"#ef4444",color:"#fff",borderRadius:"50%",width:18,height:18,fontSize:".6rem",display:"flex",alignItems:"center",justifyContent:"center",fontWeight:900}}>{cartCount}</span>}
-          {cartCount > 0 ? ` ${cartTotal.toLocaleString()} ₪` : " סל"}
-        </button>
+        <div style={{display:"flex",alignItems:"center",gap:6}}>
+          <button onClick={() => setView("contact")} style={{background:"rgba(255,255,255,.06)",border:"1px solid rgba(255,255,255,.12)",borderRadius:10,padding:"8px 10px",color:"rgba(255,255,255,.6)",fontWeight:700,cursor:"pointer",fontSize:".85rem"}} title="צור קשר">📞</button>
+          <button onClick={() => setView("orders")} style={{background:"rgba(255,255,255,.06)",border:"1px solid rgba(255,255,255,.12)",borderRadius:10,padding:"8px 10px",color:"rgba(255,255,255,.6)",fontWeight:700,cursor:"pointer",fontSize:".85rem"}} title="ההזמנות שלי">📦</button>
+          <button onClick={() => setView("cart")} style={{position:"relative",background:"rgba(245,158,11,.15)",border:"1px solid rgba(245,158,11,.3)",borderRadius:10,padding:"8px 14px",color:"#f59e0b",fontWeight:800,cursor:"pointer",fontSize:".85rem"}}>
+            🛒
+            {cartCount > 0 && <span style={{position:"absolute",top:-6,right:-6,background:"#ef4444",color:"#fff",borderRadius:"50%",width:18,height:18,fontSize:".6rem",display:"flex",alignItems:"center",justifyContent:"center",fontWeight:900}}>{cartCount}</span>}
+            {cartCount > 0 ? ` ${cartTotal.toLocaleString()} ₪` : " סל"}
+          </button>
+        </div>
       </div>
 
       <div style={{background:"linear-gradient(160deg,#0f172a,#1e1b4b,#0f172a)",padding:"28px 16px 20px",textAlign:"center"}}>
@@ -380,7 +459,7 @@ export default function App() {
             )}
           </>
         ) : (
-          <CatPage catId={selCat} cat={ALL_CATS.find(c=>c.id===selCat)} catIdx={ALL_CATS.findIndex(c=>c.id===selCat)} products={products} cart={cart} addToCart={addToCart} chgCart={chgCart} updateCartNote={updateCartNote} setLightbox={setLightbox} onBack={() => setSelCat(null)} />
+          <CatPage catId={selCat} cat={ALL_CATS.find(c=>c.id===selCat)} catIdx={ALL_CATS.findIndex(c=>c.id===selCat)} products={products} cart={cart} addToCart={addToCart} chgCart={chgCart} updateCartNote={updateCartNote} setLightbox={setLightbox} stockMap={stockMap} onBack={() => setSelCat(null)} />
         )}
       </div>
 
@@ -402,7 +481,7 @@ export default function App() {
 }
 
 // ── CATEGORY PAGE ─────────────────────────────────────────────────────
-function CatPage({catId, cat, catIdx, products, cart, addToCart, chgCart, updateCartNote, setLightbox, onBack}) {
+function CatPage({catId, cat, catIdx, products, cart, addToCart, chgCart, updateCartNote, setLightbox, stockMap, onBack}) {
   const [sort, setSort] = useState("default");
   const [viewMode, setViewMode] = useState("grid");
   const [q, setQ] = useState("");
@@ -448,8 +527,8 @@ function CatPage({catId, cat, catIdx, products, cart, addToCart, chgCart, update
         <div style={{fontSize:".85rem"}}>אין מוצרים עדיין</div>
       </div>}
       {viewMode==="grid"
-        ? <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(155px,1fr))",gap:10}}>{prods.map(p=><PCard key={p.id} prod={p} cartMap={cartMap} selColor={selColor} setSelColor={setSelColor} noteOpen={noteOpen} setNoteOpen={setNoteOpen} cart={cart} addToCart={addToCart} chgCart={chgCart} updateCartNote={updateCartNote} setLightbox={setLightbox} mode="grid"/>)}</div>
-        : <div style={{display:"flex",flexDirection:"column",gap:8}}>{prods.map(p=><PCard key={p.id} prod={p} cartMap={cartMap} selColor={selColor} setSelColor={setSelColor} noteOpen={noteOpen} setNoteOpen={setNoteOpen} cart={cart} addToCart={addToCart} chgCart={chgCart} updateCartNote={updateCartNote} setLightbox={setLightbox} mode="list"/>)}</div>
+        ? <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(155px,1fr))",gap:10}}>{prods.map(p=><PCard key={p.id} prod={p} cartMap={cartMap} selColor={selColor} setSelColor={setSelColor} noteOpen={noteOpen} setNoteOpen={setNoteOpen} cart={cart} addToCart={addToCart} chgCart={chgCart} updateCartNote={updateCartNote} setLightbox={setLightbox} stock={p.sku?stockMap?.[p.sku]:undefined} mode="grid"/>)}</div>
+        : <div style={{display:"flex",flexDirection:"column",gap:8}}>{prods.map(p=><PCard key={p.id} prod={p} cartMap={cartMap} selColor={selColor} setSelColor={setSelColor} noteOpen={noteOpen} setNoteOpen={setNoteOpen} cart={cart} addToCart={addToCart} chgCart={chgCart} updateCartNote={updateCartNote} setLightbox={setLightbox} stock={p.sku?stockMap?.[p.sku]:undefined} mode="list"/>)}</div>
       }
     </div>
   );
@@ -533,7 +612,7 @@ function ColorPickerModal({prod, curColor, setSelColor, addToCart, onClose}) {
   );
 }
 
-function PCard({prod, cartMap, selColor, setSelColor, noteOpen, setNoteOpen, cart, addToCart, chgCart, updateCartNote, setLightbox, mode}) {
+function PCard({prod, cartMap, selColor, setSelColor, noteOpen, setNoteOpen, cart, addToCart, chgCart, updateCartNote, setLightbox, stock, mode}) {
   const curColor = selColor[prod.id]||null;
   const key = prod.id+"_"+(curColor||"");
   const qty = cartMap[key]||0;
@@ -542,6 +621,11 @@ function PCard({prod, cartMap, selColor, setSelColor, noteOpen, setNoteOpen, car
   const [showColorModal, setShowColorModal] = useState(false);
   const [videoPlay, setVideoPlay] = useState(null);
   const cb = {background:"rgba(255,255,255,.04)",border:"1px solid rgba(255,255,255,.07)",borderRadius:13,overflow:"hidden"};
+  // מלאי מגיע מ-Make (סנכרון פריורטי). undefined = אין נתון מלאי, לא מציגים כלום.
+  const outOfStock = stock !== undefined && stock <= 0;
+  const StockBadge = () => stock === undefined ? null : (
+    <div style={{fontSize:".58rem",fontWeight:700,color:outOfStock?"#f87171":"#6ee7b7",marginBottom:3}}>{outOfStock?"⛔ אזל מהמלאי":`✓ במלאי (${stock})`}</div>
+  );
 
   const totalInCart = colors.length>0 ? colors.reduce((s,c)=>{const k=prod.id+"_"+c.hex;return s+(cartMap[k]||0);},0) : qty;
 
@@ -566,7 +650,9 @@ function PCard({prod, cartMap, selColor, setSelColor, noteOpen, setNoteOpen, car
     />
   ) : null;
 
-  const AddBtn = () => colors.length > 0 ? (
+  const AddBtn = () => outOfStock && qty===0 ? (
+    <button disabled style={{width:"100%",padding:"6px 0",background:"rgba(248,113,113,.12)",color:"#f87171",border:"1px solid rgba(248,113,113,.25)",borderRadius:8,fontSize:".66rem",fontWeight:700,cursor:"default"}}>אזל מהמלאי</button>
+  ) : colors.length > 0 ? (
     <div style={{display:"flex",flexDirection:"column",gap:3}}>
       <button onClick={()=>setShowColorModal(true)} style={{width:"100%",padding:"6px 0",background:"#2563eb",color:"#fff",border:"none",borderRadius:8,fontSize:".68rem",fontWeight:700,cursor:"pointer"}}>
         🎨 בחר צבע
@@ -597,6 +683,7 @@ function PCard({prod, cartMap, selColor, setSelColor, noteOpen, setNoteOpen, car
           <div style={{fontWeight:700,fontSize:".78rem",overflow:"hidden",whiteSpace:"nowrap",textOverflow:"ellipsis"}}>{prod.name}</div>
           <div style={{fontSize:".58rem",color:"rgba(255,255,255,.28)",marginTop:1}}>{[prod.sku&&`מקט: ${prod.sku}`,prod.barcode&&`ברקוד: ${prod.barcode}`].filter(Boolean).join(" · ")}</div>
           {prod.price&&<div style={{fontWeight:800,color:"#f59e0b",fontSize:".82rem",marginTop:2}}>{parseFloat(prod.price).toLocaleString()} ₪</div>}
+          <StockBadge/>
         </div>
         <div style={{display:"flex",flexDirection:"column",gap:4,flexShrink:0,minWidth:72}}><AddBtn/></div>
       </div>
@@ -618,6 +705,7 @@ function PCard({prod, cartMap, selColor, setSelColor, noteOpen, setNoteOpen, car
         <div style={{fontWeight:700,fontSize:".7rem",lineHeight:1.3,height:"2.6em",overflow:"hidden",marginBottom:2}}>{prod.name}</div>
         <div style={{fontSize:".57rem",color:"rgba(255,255,255,.28)",marginBottom:2}}>{prod.sku||prod.barcode||""}</div>
         {prod.price&&<div style={{fontWeight:800,color:"#f59e0b",fontSize:".8rem",marginBottom:5}}>{parseFloat(prod.price).toLocaleString()} ₪</div>}
+        <StockBadge/>
         <ColorsRow/>
         <AddBtn/>
         <NoteInput/>
@@ -795,7 +883,7 @@ ${noteHtml}
           <button onClick={sendWA} style={{width:'100%',padding:'13px',background:'#16a34a',color:'#fff',border:'none',borderRadius:12,fontWeight:800,cursor:'pointer',fontSize:'.88rem',marginBottom:9}}>📱 שלח טקסט ב-WhatsApp</button>
           <button onClick={()=>setEmailModal(true)} style={{width:'100%',padding:'12px',background:'rgba(59,130,246,.15)',color:'#93c5fd',border:'1px solid rgba(59,130,246,.25)',borderRadius:12,fontWeight:700,cursor:'pointer',fontSize:'.85rem',marginBottom:9}}>✉️ שלח במייל</button>
           <button onClick={shareLink} style={{width:'100%',padding:'11px',background:'rgba(139,92,246,.15)',color:'#c4b5fd',border:'1px solid rgba(139,92,246,.25)',borderRadius:12,fontWeight:700,cursor:'pointer',fontSize:'.82rem',marginBottom:9}}>🔗 {shareMsg||'שתף קישור לקטלוג'}</button>
-          <button onClick={onOrderDone} style={{width:'100%',padding:'12px',background:'rgba(16,185,129,.12)',color:'#6ee7b7',border:'1px solid rgba(16,185,129,.2)',borderRadius:12,fontWeight:700,cursor:'pointer',fontSize:'.85rem',marginBottom:9}}>✅ סיום הזמנה וניקוי סל</button>
+          <button onClick={onOrderDone} style={{width:'100%',padding:'12px',background:'rgba(16,185,129,.12)',color:'#6ee7b7',border:'1px solid rgba(16,185,129,.2)',borderRadius:12,fontWeight:700,cursor:'pointer',fontSize:'.85rem',marginBottom:9}}>✅ שלח הזמנה וסיים</button>
           <button onClick={onBack} style={{width:'100%',padding:'10px',background:'transparent',color:'rgba(255,255,255,.3)',border:'1px solid rgba(255,255,255,.06)',borderRadius:12,cursor:'pointer',fontSize:'.8rem'}}>← המשך קנייה</button>
         </div>
       )}
@@ -818,6 +906,113 @@ ${noteHtml}
   );
 }
 
+// ── מסך "ההזמנות שלי" ────────────────────────────────────────────────
+// מציג את ההזמנות ששויכו לדפדפן הזה (מקומית) ושואב סטטוס עדכני מ-Make (תרחיש 2).
+function OrdersView({onBack}) {
+  const [ids] = useState(() => getMyOrderIds());
+  const [statuses, setStatuses] = useState({});
+  const [loading, setLoading] = useState(true);
+
+  const refresh = async () => {
+    setLoading(true);
+    const results = await Promise.all(ids.map(id => callMakeWebhook(MAKE_WEBHOOKS.orderStatus, {orderId: id})));
+    const map = {};
+    ids.forEach((id, i) => { map[id] = results[i]; });
+    setStatuses(map);
+    setLoading(false);
+  };
+
+  useEffect(() => {
+    if (!ids.length) { setLoading(false); return; }
+    refresh();
+    const iv = setInterval(refresh, 30000);
+    return () => clearInterval(iv);
+  }, []);
+
+  return (
+    <div style={{minHeight:'100vh',background:'#0a0a0f',color:'#fff',direction:'rtl',fontFamily:"'Segoe UI',Arial,sans-serif"}}>
+      <div style={{display:'flex',alignItems:'center',gap:12,padding:'13px 16px',borderBottom:'1px solid rgba(255,255,255,.06)',background:'rgba(10,10,15,.97)',position:'sticky',top:0,zIndex:10}}>
+        <button onClick={onBack} style={{background:'none',border:'none',color:'rgba(255,255,255,.45)',cursor:'pointer',fontSize:'1.1rem'}}>←</button>
+        <span style={{fontWeight:800,fontSize:'.92rem'}}>📦 ההזמנות שלי</span>
+        {!!ids.length && <button onClick={refresh} style={{marginRight:'auto',background:'none',border:'none',color:'rgba(255,255,255,.35)',cursor:'pointer',fontSize:'.9rem'}} title="רענן">🔄</button>}
+      </div>
+      <div style={{padding:14,maxWidth:580,margin:'0 auto',paddingBottom:24}}>
+        {!ids.length ? (
+          <div style={{textAlign:'center',padding:'60px 20px',color:'rgba(255,255,255,.22)'}}>
+            <div style={{fontSize:'2.8rem',marginBottom:12}}>📦</div>
+            <div>עדיין לא נשלחו הזמנות מהדפדפן הזה</div>
+          </div>
+        ) : !MAKE_WEBHOOKS.orderStatus ? (
+          <div style={{padding:14,background:'rgba(245,158,11,.08)',border:'1px solid rgba(245,158,11,.25)',borderRadius:12,fontSize:'.78rem',color:'#fbbf24',lineHeight:1.7}}>
+            ⚠️ מעקב סטטוס חי עדיין לא מוגדר. יש להשלים את תרחיש 2 ב-Make ולהדביק את כתובת ה-Webhook בקוד (MAKE_WEBHOOKS.orderStatus).
+          </div>
+        ) : ids.map(id => {
+          const s = statuses[id];
+          return (
+            <div key={id} style={{background:'rgba(255,255,255,.04)',border:'1px solid rgba(255,255,255,.07)',borderRadius:13,padding:'13px 14px',marginBottom:9}}>
+              <div style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}>
+                <span style={{fontWeight:800,fontSize:'.85rem'}}>{id}</span>
+                <span style={{fontSize:'.72rem',fontWeight:700,color: s?.status?.includes('סופית')?'#6ee7b7' : s?.status ? '#f59e0b' : 'rgba(255,255,255,.3)'}}>
+                  {loading && !s ? 'טוען...' : (s?.status || 'ממתין לעדכון')}
+                </span>
+              </div>
+              {s?.priorityOrderName && <div style={{fontSize:'.68rem',color:'rgba(255,255,255,.35)',marginTop:4}}>מס' הזמנה בפריורטי: {s.priorityOrderName}</div>}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+// ── טופס יצירת קשר ────────────────────────────────────────────────────
+// שולח ל-Make (תרחיש 6) שמעביר הלאה למייל. יש גם קישור WhatsApp ידני מהיר כגיבוי.
+function ContactView({onBack}) {
+  const [name, setName] = useState("");
+  const [phone, setPhone] = useState("");
+  const [message, setMessage] = useState("");
+  const [sent, setSent] = useState(false);
+  const [sending, setSending] = useState(false);
+
+  const submit = async () => {
+    if (!name.trim() || !phone.trim()) return;
+    setSending(true);
+    await callMakeWebhook(MAKE_WEBHOOKS.contact, {
+      name, phone, message,
+      createdAt: new Date().toISOString(),
+    });
+    setSending(false);
+    setSent(true);
+  };
+
+  const waText = encodeURIComponent(`שלום, שמי ${name || '___'}${message ? '\n' + message : ''}`);
+
+  return (
+    <div style={{minHeight:'100vh',background:'#0a0a0f',color:'#fff',direction:'rtl',fontFamily:"'Segoe UI',Arial,sans-serif"}}>
+      <div style={{display:'flex',alignItems:'center',gap:12,padding:'13px 16px',borderBottom:'1px solid rgba(255,255,255,.06)',background:'rgba(10,10,15,.97)',position:'sticky',top:0,zIndex:10}}>
+        <button onClick={onBack} style={{background:'none',border:'none',color:'rgba(255,255,255,.45)',cursor:'pointer',fontSize:'1.1rem'}}>←</button>
+        <span style={{fontWeight:800,fontSize:'.92rem'}}>📞 יצירת קשר</span>
+      </div>
+      <div style={{padding:14,maxWidth:480,margin:'0 auto',paddingBottom:24}}>
+        {sent ? (
+          <div style={{textAlign:'center',padding:'50px 20px'}}>
+            <div style={{fontSize:'2.4rem',marginBottom:10}}>✅</div>
+            <div style={{fontWeight:700,marginBottom:16}}>הפנייה נשלחה, ניצור קשר בהקדם</div>
+            <a href={`https://wa.me/972546551583?text=${waText}`} target="_blank" rel="noreferrer" style={{display:'inline-block',padding:'11px 20px',background:'#16a34a',color:'#fff',borderRadius:10,fontWeight:700,textDecoration:'none',fontSize:'.85rem'}}>📱 או המשך ב-WhatsApp</a>
+          </div>
+        ) : (
+          <>
+            <input value={name} onChange={e=>setName(e.target.value)} placeholder="שם מלא" style={{width:'100%',padding:'11px 13px',marginBottom:9,background:'rgba(255,255,255,.05)',border:'1px solid rgba(255,255,255,.1)',borderRadius:10,color:'#fff',outline:'none',direction:'rtl',fontSize:'.85rem'}}/>
+            <input value={phone} onChange={e=>setPhone(e.target.value)} placeholder="טלפון" style={{width:'100%',padding:'11px 13px',marginBottom:9,background:'rgba(255,255,255,.05)',border:'1px solid rgba(255,255,255,.1)',borderRadius:10,color:'#fff',outline:'none',direction:'rtl',fontSize:'.85rem'}}/>
+            <textarea value={message} onChange={e=>setMessage(e.target.value)} placeholder="הודעה (לא חובה)" rows={4} style={{width:'100%',padding:'11px 13px',marginBottom:14,background:'rgba(255,255,255,.05)',border:'1px solid rgba(255,255,255,.1)',borderRadius:10,color:'#fff',outline:'none',direction:'rtl',fontSize:'.85rem',resize:'none',fontFamily:'inherit'}}/>
+            <button onClick={submit} disabled={!name.trim()||!phone.trim()||sending} style={{width:'100%',padding:'12px',background:(!name.trim()||!phone.trim())?'rgba(37,99,235,.3)':'#2563eb',color:'#fff',border:'none',borderRadius:12,fontWeight:700,cursor:(!name.trim()||!phone.trim())?'default':'pointer',fontSize:'.85rem',marginBottom:9}}>{sending?'שולח...':'שלח פנייה'}</button>
+            <a href={`https://wa.me/972546551583?text=${waText}`} target="_blank" rel="noreferrer" style={{display:'block',textAlign:'center',padding:'11px',background:'rgba(22,163,74,.12)',color:'#6ee7b7',border:'1px solid rgba(22,163,74,.25)',borderRadius:12,fontWeight:700,textDecoration:'none',fontSize:'.82rem'}}>📱 או פנה ישירות ב-WhatsApp</a>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
 
 function Lightbox({lb, onClose}) {
   const [cur, setCur] = useState(0);
